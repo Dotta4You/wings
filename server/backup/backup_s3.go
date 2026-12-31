@@ -226,6 +226,12 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 				return "", backoff.Permanent(fmt.Errorf("backup: failed to rewind S3 part: %w", err))
 			}
 			body = io.NopCloser(io.LimitReader(seeker, size))
+			// The HTTP client can still be reading the body of an attempt after it
+			// has failed. Give each attempt its own offset where possible, so that
+			// it cannot consume data that belongs to the retry.
+			if ra, ok := seeker.(io.ReaderAt); ok {
+				body = io.NopCloser(io.NewSectionReader(ra, startPos, size))
+			}
 		} else {
 			body = io.NopCloser(bytes.NewReader(buffered))
 		}
@@ -270,6 +276,12 @@ func (fu *s3FileUploader) uploadPart(ctx context.Context, part string, size int6
 			return "", permanent.Unwrap()
 		}
 		return "", err
+	}
+	// Continue with the next part, regardless of how the body was read.
+	if seeker != nil {
+		if _, err := seeker.Seek(startPos+size, io.SeekStart); err != nil {
+			return "", fmt.Errorf("backup: failed to seek to next S3 part: %w", err)
+		}
 	}
 	return etag, nil
 }
