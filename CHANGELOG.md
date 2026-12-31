@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+### Fixed
+* Uploading a file with the name of an existing directory no longer deletes that directory.
+* Stopping a server quickly, or a failed start, is no longer mistaken for a crash that restarts the server.
+* Backups and transfers no longer fail if a file is removed or truncated while it is being archived. Truncated files are padded with zeros.
+* Restoring a backup, receiving a transfer, or extracting an archive no longer fails on files with setuid, setgid or sticky bits. The bits are dropped.
+* Retried S3 part uploads can no longer send corrupt data.
+* Failing to create the server for an incoming transfer no longer causes a panic.
+* Downloading a file that is being written to no longer results in a truncated download.
+* Changes to the file denylist of an egg apply when a server is synced, rather than only after restarting Wings.
+* The configuration, server states and activity database can no longer be lost or corrupted by a crash during a write.
+* The limit of three simultaneous remote downloads per server can no longer be exceeded by parallel requests.
+* Deleting or changing the mode of multiple files is refused before any file is changed if one of them is on the denylist.
+* Reading server logs from Docker times out if Docker does not respond, and supports lines of up to 1 MiB.
+
+### Changed
+* Compressing selected files no longer walks unrelated directories.
+* Resource usage events no longer pile up while a server is being stopped for exceeding its disk limit.
+* Update `github.com/andybalholm/brotli` to v1.2.7 ([GO-2026-6888](https://pkg.go.dev/vuln/GO-2026-6888)), and Go to 1.26.12 and 1.27.5.
+
 ## v1.12.3
 ### Fixed
 * Support properly restricting configuration in egg templating

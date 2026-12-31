@@ -202,6 +202,9 @@ func (s *Server) Sync() error {
 	// Update the disk space limits for the server whenever the configuration for
 	// it changes.
 	s.fs.SetDiskLimit(s.DiskSpace())
+	// Files added to the denylist of the egg must be blocked right away, rather than
+	// only once Wings restarts.
+	s.fs.SetDenylist(s.cfg.snapshot().Egg.FileDenylist)
 
 	s.SyncWithEnvironment()
 
@@ -338,14 +341,21 @@ func (s *Server) EnsureDataDirectoryExists() error {
 // OnStateChange sets the state of the server internally. This function handles crash detection as
 // well as reporting to event listeners for the server.
 func (s *Server) OnStateChange() {
+	s.onStateChange(s.Environment.State())
+}
+
+// onStateChange handles the environment entering the given state. The state is
+// passed in, rather than read from the environment, since the environment may
+// have changed again by the time an event is handled. Missing the "stopping"
+// state of a server would make stopping it look like a crash.
+func (s *Server) onStateChange(st string) {
 	prevState := s.resources.State.Load()
 
-	st := s.Environment.State()
 	// Update the currently tracked state for the server.
 	s.resources.State.Store(st)
 
 	// Emit the event to any listeners that are currently registered.
-	if prevState != s.Environment.State() {
+	if prevState != st {
 		s.Log().Debug("saw server status change event", "status", st)
 		s.Events().Publish(StatusEvent, st)
 	}
@@ -365,7 +375,7 @@ func (s *Server) OnStateChange() {
 	// automatically attempt to start the process back up for the user. This is done in a
 	// separate thread as to not block any actions currently taking place in the flow
 	// that called this function.
-	if (prevState == environment.ProcessStartingState || prevState == environment.ProcessRunningState) && s.Environment.State() == environment.ProcessOfflineState {
+	if (prevState == environment.ProcessStartingState || prevState == environment.ProcessRunningState) && st == environment.ProcessOfflineState {
 		s.Log().Info("detected server as entering a crashed state; running crash handler")
 
 		go func(server *Server) {

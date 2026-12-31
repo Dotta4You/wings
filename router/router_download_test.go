@@ -2,6 +2,7 @@ package router
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -235,4 +236,40 @@ func TestGetDownloadFile(t *testing.T) {
 		w := h.get("/download/file", makeToken(h.serverUUID, revokedUser, "/hello.txt", tokens.FileDownload, issuedAt))
 		assert.Equal(t, http.StatusNotFound, w.Code)
 	})
+}
+
+// A file that grows while it is downloaded is sent with the size it had at first,
+// rather than being cut off.
+func TestGetDownloadFileThatGrows(t *testing.T) {
+	h := newDownloadHarness(t)
+	const size = 64<<20 + 10
+	p := filepath.Join(h.volumeDir, "latest.log")
+	require.NoError(t, os.WriteFile(p, make([]byte, size), 0o644))
+
+	srv := httptest.NewServer(h.router)
+	t.Cleanup(srv.Close)
+	now := time.Now().Add(2 * time.Second)
+	tok := signDownloadJWT(t, &tokens.FilePayload{
+		RegisteredClaims: jwt.RegisteredClaims{IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(5 * time.Minute))},
+		Scoped:           tokens.Scoped{Scope: string(tokens.FileDownload)},
+		ServerUuid:       h.serverUUID,
+		UserUuid:         uuid.NewString(),
+		FilePath:         "/latest.log",
+		UniqueId:         uuid.NewString(),
+	})
+	res, err := http.Get(srv.URL + "/download/file?token=" + tok)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
+
+	// The server is still sending the file, since it does not fit in the socket buffers.
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.Write(make([]byte, 1<<20))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	n, err := io.Copy(io.Discard, res.Body)
+	require.NoError(t, err)
+	require.Equal(t, int64(size), n)
 }

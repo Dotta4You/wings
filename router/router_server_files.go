@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"io"
 	"log/slog"
 	"net/http"
@@ -68,7 +67,7 @@ func getServerFileContents(c *gin.Context) {
 	//
 	// @see https://github.com/pterodactyl/panel/issues/3131
 	r := io.LimitReader(f, st.Size())
-	if _, err = bufio.NewReader(r).WriteTo(c.Writer); err != nil {
+	if _, err = io.Copy(c.Writer, r); err != nil {
 		// Pretty sure this will unleash chaos on the response, but its a risk we can
 		// take since a panic will at least be recovered and this should be incredibly
 		// rare?
@@ -110,6 +109,8 @@ const (
 	maxBatchFileEntries = 1000
 	// maxBatchFileWorkers bounds concurrent goroutines used by batch file ops.
 	maxBatchFileWorkers = 8
+	// maxServerDownloads caps how many remote files a server can pull at once.
+	maxServerDownloads = 3
 )
 
 // Renames (or moves) files for a server.
@@ -234,6 +235,15 @@ func postServerDeleteFiles(c *gin.Context) {
 		return
 	}
 
+	// Check every file before deleting any, so that a request is either refused or
+	// processed, and nothing is still being deleted after it has been refused.
+	for _, p := range data.Files {
+		if err := s.Filesystem().IsIgnored(path.Join(data.Root, p)); err != nil {
+			middleware.CaptureAndAbort(c, err)
+			return
+		}
+	}
+
 	g, ctx := errgroup.WithContext(c.Request.Context())
 	g.SetLimit(maxBatchFileWorkers)
 
@@ -241,11 +251,6 @@ func postServerDeleteFiles(c *gin.Context) {
 	// fail just abort the process entirely.
 	for _, p := range data.Files {
 		pi := path.Join(data.Root, p)
-		if err := s.Filesystem().IsIgnored(pi); err != nil {
-			middleware.CaptureAndAbort(c, err)
-			return
-		}
-
 		g.Go(func() error {
 			select {
 			case <-ctx.Done():
@@ -349,19 +354,18 @@ func postServerPullRemoteFile(c *gin.Context) {
 		return
 	}
 	// Do not allow more than three simultaneous remote file downloads at one time.
-	if len(downloader.ByServer(s.ID())) >= 3 {
+	dl := downloader.TryNew(s, downloader.DownloadRequest{
+		Directory: data.RootPath,
+		URL:       u,
+		FileName:  data.FileName,
+		UseHeader: data.UseHeader,
+	}, maxServerDownloads)
+	if dl == nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 			"error": "This server has reached its limit of 3 simultaneous remote file downloads at once. Please wait for one to complete before trying again.",
 		})
 		return
 	}
-
-	dl := downloader.New(s, downloader.DownloadRequest{
-		Directory: data.RootPath,
-		URL:       u,
-		FileName:  data.FileName,
-		UseHeader: data.UseHeader,
-	})
 
 	download := func() error {
 		s.Log().Info("starting pull of remote file to disk", "download_id", dl.Identifier, "url", u.String())
@@ -575,15 +579,19 @@ func postServerChmodFile(c *gin.Context) {
 		return
 	}
 
-	g, ctx := errgroup.WithContext(c.Request.Context())
-	g.SetLimit(maxBatchFileWorkers)
-
-	// Loop over the array of files passed in and perform the move or rename action against each.
+	// Check every file before changing any, see postServerDeleteFiles.
 	for _, p := range data.Files {
 		if err := s.Filesystem().IsIgnored(path.Join(data.Root, p.File)); err != nil {
 			middleware.CaptureAndAbort(c, err)
 			return
 		}
+	}
+
+	g, ctx := errgroup.WithContext(c.Request.Context())
+	g.SetLimit(maxBatchFileWorkers)
+
+	// Loop over the array of files passed in and change the mode of each.
+	for _, p := range data.Files {
 		g.Go(func() error {
 			select {
 			case <-ctx.Done():
@@ -797,9 +805,10 @@ func handleFileUpload(p string, s *server.Server, r io.Reader, limit int64) erro
 		return err
 	}
 
+	// WriteFrom removes the partial file itself if writing fails. Do not delete p
+	// here: it may be a directory the upload was refused for.
 	n, err := s.Filesystem().WriteFrom(p, io.LimitReader(r, limit+1))
 	if err != nil {
-		_ = s.Filesystem().Delete(p)
 		return err
 	}
 	if n > limit {

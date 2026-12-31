@@ -570,7 +570,7 @@ func WriteToDisk(c *Configuration) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.path, b, 0o600); err != nil {
+	if err := system.WriteFileAtomic(c.path, b, 0o600); err != nil {
 		return err
 	}
 	return nil

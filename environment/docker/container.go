@@ -469,7 +469,11 @@ func (e *Environment) sendCommandContext(ctx context.Context, c string) error {
 // is running or not, it will simply try to read the last X bytes of the file
 // and return them.
 func (e *Environment) Readlog(lines int) ([]string, error) {
-	r, err := e.client.ContainerLogs(context.Background(), e.Id, client.ContainerLogsOptions{
+	// Do not wait forever if Docker does not respond.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	r, err := e.client.ContainerLogs(ctx, e.Id, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Tail:       strconv.Itoa(lines),
@@ -481,8 +485,14 @@ func (e *Environment) Readlog(lines int) ([]string, error) {
 
 	var out []string
 	scanner := bufio.NewScanner(r)
+	// The default limit of 64 KiB per line drops all output from the first line that
+	// exceeds it.
+	scanner.Buffer(nil, 1024*1024)
 	for scanner.Scan() {
 		out = append(out, scanner.Text())
+	}
+	if err := scanner.Err(); err != nil {
+		e.log().Warn("failed to read all of the server logs", "error", err)
 	}
 
 	return out, nil

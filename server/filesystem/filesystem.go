@@ -55,8 +55,8 @@ type Filesystem struct {
 	lookupInProgress  atomic.Bool
 	walkFailed        atomic.Bool
 	diskCheckInterval time.Duration
-	denylist          *ignore.GitIgnore
-	hasDenylist       bool
+	// denylist is nil if there are no patterns to match.
+	denylist atomic.Pointer[ignore.GitIgnore]
 
 	isTest bool
 }
@@ -75,12 +75,20 @@ func New(root string, size int64, denylist []string) (*Filesystem, error) {
 		rootPath:          root,
 		diskCheckInterval: time.Duration(config.Get().System.DiskCheckInterval),
 		lastLookupTime:    &usageLookupTime{},
-		denylist:          ignore.CompileIgnoreLines(denylist...),
-		hasDenylist:       slices.ContainsFunc(denylist, func(l string) bool { return strings.TrimSpace(l) != "" }),
 	}
+	fs.SetDenylist(denylist)
 	fs.root.Store(r)
 	fs.quota.SetLimit(size)
 	return fs, nil
+}
+
+// SetDenylist replaces the patterns for the files that users cannot access.
+func (fs *Filesystem) SetDenylist(patterns []string) {
+	if !slices.ContainsFunc(patterns, func(l string) bool { return strings.TrimSpace(l) != "" }) {
+		fs.denylist.Store(nil)
+		return
+	}
+	fs.denylist.Store(ignore.CompileIgnoreLines(patterns...))
 }
 
 // openRoot returns the server's open os.Root, reopening it if the directory at
@@ -330,6 +338,9 @@ func (fs *Filesystem) openForWrite(p string, flag int, mode os.FileMode) (*os.Fi
 		}
 	}
 
+	// os.Root refuses any mode with more than permission bits, such as setuid, which
+	// files in backups and archives can have.
+	mode = mode.Perm()
 	openFlags := (flag &^ os.O_TRUNC) | os.O_CREATE | syscall.O_NONBLOCK
 	file, err := openFileRetryBusy(root, clean, openFlags, mode)
 	if err != nil {

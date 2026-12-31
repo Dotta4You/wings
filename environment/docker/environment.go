@@ -56,6 +56,9 @@ type Environment struct {
 
 	// Tracks the environment state.
 	st *system.AtomicString
+	// stMu keeps the order of state change events the same as the order in which
+	// the state changed. It is only needed to change the state, not to read it.
+	stMu sync.Mutex
 
 	// Tracks how often the attached stream has ended while the container kept
 	// running, guarded by mu.
@@ -240,6 +243,9 @@ func validateState(state string) {
 func (e *Environment) SetState(state string) {
 	validateState(state)
 
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+
 	// Emit the event to any listeners that are currently registered.
 	if e.State() != state {
 		// If the state changed make sure we update the internal tracking to note that.
@@ -255,6 +261,9 @@ func (e *Environment) SetStateIf(expected, state string) bool {
 	if expected == state {
 		return e.State() == state
 	}
+	e.stMu.Lock()
+	defer e.stMu.Unlock()
+
 	if !e.st.CompareAndSwap(expected, state) {
 		return false
 	}

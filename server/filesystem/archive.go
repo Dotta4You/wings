@@ -22,7 +22,8 @@ import (
 	"github.com/pterodactyl/wings/system"
 )
 
-const memory = 4 * 1024
+// memory is the size of the buffers used to copy files into an archive.
+const memory = 64 * 1024
 
 var pool = sync.Pool{
 	New: func() any {
@@ -210,6 +211,10 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 			if baseDir != "." {
 				relative = strings.TrimPrefix(fullPath, baseDir+"/")
 			}
+			// Do not walk directories that none of the requested files are in.
+			if len(a.Files) > 0 && d.IsDir() && fullPath != baseDir && !a.mayContainFiles(relative) {
+				return iofs.SkipDir
+			}
 			return callback(root, fullPath, relative, d)
 		}
 	})
@@ -287,6 +292,29 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 		}
 	}
 
+	// Open the file before writing its header. Once the header is written the
+	// archive must contain exactly that many bytes, so a file that is removed in
+	// between would otherwise make the whole archive fail.
+	var f *os.File
+	if s.Mode().IsRegular() && s.Size() > 0 {
+		f, err = root.OpenFile(fullPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("failed to open '%s' for copying: %w", relative, err)
+		}
+		defer f.Close()
+
+		// The path may refer to a different file by now, so describe the open one.
+		if s, err = f.Stat(); err != nil {
+			return fmt.Errorf("failed to stat '%s': %w", relative, err)
+		}
+		if !s.Mode().IsRegular() {
+			return nil
+		}
+	}
+
 	header, err := tar.FileInfoHeader(s, filepath.ToSlash(target))
 	if err != nil {
 		return fmt.Errorf("failed to get tar#FileInfoHeader for '%s': %w", fullPath, err)
@@ -298,7 +326,7 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 	}
 
 	// If the size of the file is less than 1 (or not a regular file, e.g. symlink/fifo), skip copying body.
-	if header.Size < 1 || !s.Mode().IsRegular() {
+	if header.Size < 1 || f == nil {
 		return nil
 	}
 
@@ -306,21 +334,39 @@ func (a *Archive) addToArchive(root *os.Root, fullPath, relative string, entry i
 	defer pool.Put(bp)
 	buf := *bp
 
-	f, err := root.OpenFile(fullPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	n, err := io.CopyBuffer(a.w, io.LimitReader(f, header.Size), buf)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("failed to open '%s' for copying: %w", header.Name, err)
-	}
-	defer f.Close()
-
-	if fst, serr := f.Stat(); serr != nil || !fst.Mode().IsRegular() {
-		return nil
-	}
-
-	if _, err := io.CopyBuffer(a.w, io.LimitReader(f, header.Size), buf); err != nil {
 		return fmt.Errorf("failed to copy '%s' to archive: %w", header.Name, err)
 	}
+	// A running server can truncate a file while it is being read, such as when it
+	// rotates its logs. Pad the entry like GNU tar does, rather than failing the
+	// entire backup or transfer.
+	if n < header.Size {
+		slog.Warn("file shrank while it was being archived, padding it with zeros", "name", fullPath, "missing", header.Size-n)
+		if _, err := io.CopyBuffer(a.w, io.LimitReader(zeroReader{}, header.Size-n), buf); err != nil {
+			return fmt.Errorf("failed to pad '%s' in archive: %w", header.Name, err)
+		}
+	}
 	return nil
+}
+
+// zeroReader is an endless source of zero bytes.
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// mayContainFiles reports whether the directory is, is inside of, or is a parent
+// of any of the paths in a.Files.
+func (a *Archive) mayContainFiles(relative string) bool {
+	dir := strings.TrimSuffix(relative, "/") + "/"
+	for _, f := range a.Files {
+		f = strings.TrimSuffix(f, "/") + "/"
+		if strings.HasPrefix(dir, f) || strings.HasPrefix(f, dir) {
+			return true
+		}
+	}
+	return false
 }
