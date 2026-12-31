@@ -165,6 +165,24 @@ func New(s *server.Server, r DownloadRequest) *Download {
 	return &dl
 }
 
+// TryNew is like New, but returns nil if the server already has max downloads in
+// progress. Checking and tracking happen under one lock, so that requests sent
+// at the same time cannot exceed the limit.
+func TryNew(s *server.Server, r DownloadRequest, max int) *Download {
+	dl := &Download{
+		Identifier: uuid.Must(uuid.NewRandom()).String(),
+		req:        r,
+		server:     s,
+	}
+	instance.mu.Lock()
+	defer instance.mu.Unlock()
+	if len(instance.serverCache[s.ID()]) >= max {
+		return nil
+	}
+	instance.trackLocked(dl)
+	return dl
+}
+
 // ByServer returns all the tracked downloads for a given server instance.
 func ByServer(sid string) []*Download {
 	instance.mu.Lock()
@@ -329,6 +347,11 @@ type Downloader struct {
 func (d *Downloader) track(dl *Download) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.trackLocked(dl)
+}
+
+// trackLocked tracks a download. The caller must hold mu.
+func (d *Downloader) trackLocked(dl *Download) {
 	sid := dl.server.ID()
 	if _, ok := d.downloadCache[dl.Identifier]; !ok {
 		d.downloadCache[dl.Identifier] = dl

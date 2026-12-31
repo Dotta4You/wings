@@ -19,6 +19,12 @@ var (
 	db *gorm.DB
 )
 
+// pragmas are part of the data source name since they apply to a single connection,
+// and the connection is replaced regularly. With a write-ahead log the database
+// cannot be corrupted by a crash or power loss, and does not need to be synced for
+// each transaction.
+const pragmas = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+
 // Initialize configures the local SQLite database for Wings and ensures that the models have
 // been fully migrated.
 func Initialize() error {
@@ -26,7 +32,7 @@ func Initialize() error {
 		panic("database: attempt to initialize more than once during application lifecycle")
 	}
 	p := filepath.Join(config.Get().System.RootDirectory, "wings.db")
-	instance, err := gorm.Open(sqlite.Open(p), &gorm.Config{
+	instance, err := gorm.Open(sqlite.Open(p+pragmas), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
@@ -38,12 +44,6 @@ func Initialize() error {
 	} else {
 		sql.SetMaxOpenConns(1)
 		sql.SetConnMaxLifetime(time.Hour)
-	}
-	if tx := db.Exec("PRAGMA synchronous = OFF"); tx.Error != nil {
-		return tx.Error
-	}
-	if tx := db.Exec("PRAGMA journal_mode = MEMORY"); tx.Error != nil {
-		return tx.Error
 	}
 	if err := db.AutoMigrate(&models.Activity{}); err != nil {
 		return err

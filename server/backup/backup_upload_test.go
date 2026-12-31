@@ -192,3 +192,47 @@ func TestS3UploadPartPermanent4xxAndCanceledContext(t *testing.T) {
 		assert.Zero(t, attempts.Load())
 	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The transport may still read the body of a failed attempt while the part is sent
+// again. That must not take data away from the new attempt, or from the next part.
+func TestS3UploadPartAttemptsDoNotShareOffset(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 512)
+	p := filepath.Join(t.TempDir(), "part.bin")
+	require.NoError(t, os.WriteFile(p, payload, 0o600))
+	f, err := os.Open(p)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+
+	partSize := len(payload) / 2
+	var stale io.Reader
+	var received [][]byte
+	uploader := newS3FileUploader(f)
+	uploader.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		res := &http.Response{Header: http.Header{"Etag": {`"etag"`}}, Body: http.NoBody, Request: r}
+		if stale == nil {
+			stale = r.Body
+			res.StatusCode = http.StatusServiceUnavailable
+			return res, nil
+		}
+		_, _ = io.CopyN(io.Discard, stale, 100)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		received = append(received, b)
+		res.StatusCode = http.StatusOK
+		return res, nil
+	})}
+
+	for range 2 {
+		_, err := uploader.uploadPart(context.Background(), "http://s3.test/part", int64(partSize))
+		require.NoError(t, err)
+	}
+	require.Len(t, received, 2)
+	require.Equal(t, payload[:partSize], received[0])
+	require.Equal(t, payload[partSize:], received[1])
+}

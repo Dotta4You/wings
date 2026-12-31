@@ -5,6 +5,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	ignore "github.com/sabhiram/go-gitignore"
 )
 
 // maxSymlinkHops matches Linux's MAXSYMLINKS limit when resolving symlinks
@@ -14,28 +16,29 @@ const maxSymlinkHops = 40
 // IsIgnored checks if any of the given paths (or their symlink-resolved targets
 // inside the server root) match the server's file denylist.
 func (fs *Filesystem) IsIgnored(paths ...string) error {
-	if !fs.hasDenylist {
+	denylist := fs.denylist.Load()
+	if denylist == nil {
 		return nil
 	}
 	for _, p := range paths {
-		if fs.matchesDenylist(p) {
+		if matchesDenylist(denylist, p) {
 			return &Error{code: ErrCodeDenylistFile, path: p, resolved: p}
 		}
-		if resolved := fs.resolveInRoot(p); resolved != "" && fs.matchesDenylist(resolved) {
+		if resolved := fs.resolveInRoot(p); resolved != "" && matchesDenylist(denylist, resolved) {
 			return &Error{code: ErrCodeDenylistFile, path: p, resolved: resolved}
 		}
 	}
 	return nil
 }
 
-func (fs *Filesystem) matchesDenylist(p string) bool {
+func matchesDenylist(denylist *ignore.GitIgnore, p string) bool {
 	// Match against the cleaned path the filesystem will use. A trailing slash is
 	// kept so that it still matches patterns for directories.
 	cleaned := path.Clean("/" + filepath.ToSlash(p))
 	if strings.HasSuffix(p, "/") && cleaned != "/" {
 		cleaned += "/"
 	}
-	return fs.denylist.MatchesPath(cleaned)
+	return denylist.MatchesPath(cleaned)
 }
 
 // resolveInRoot returns the server-relative path that p refers to after

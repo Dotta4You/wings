@@ -100,6 +100,11 @@ func (t *Transfer) SetStatus(s Status) {
 	// If we are cancelling, then we can't go back to processing.
 	t.status.Store(s)
 
+	// An incoming transfer has no server until it has been created, and can be
+	// canceled before that if creating it fails.
+	if t.Server == nil {
+		return
+	}
 	t.Server.Events().Publish(server.TransferStatusEvent, s)
 }
 

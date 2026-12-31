@@ -3,7 +3,6 @@ package server
 import (
 	"regexp"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,42 +13,33 @@ import (
 )
 
 type diskSpaceLimiter struct {
-	o      atomic.Pointer[sync.Once]
-	server *Server
+	triggered atomic.Bool
+	server    *Server
 }
 
 func newDiskLimiter(s *Server) *diskSpaceLimiter {
-	dsl := &diskSpaceLimiter{server: s}
-	dsl.o.Store(&sync.Once{})
-	return dsl
+	return &diskSpaceLimiter{server: s}
 }
 
 // Reset the disk space limiter status.
 func (dsl *diskSpaceLimiter) Reset() {
-	dsl.o.Store(&sync.Once{})
+	dsl.triggered.Store(false)
 }
 
 // Trigger the disk space limiter which will attempt to stop a running server instance within
-// 15 seconds, and terminate it forcefully if it does not stop.
+// a minute, and terminate it forcefully if it does not stop.
 //
 // This function is only executed one time, so whenever a server is marked as booting the limiter
-// should be reset, so it can properly be triggered as needed.
+// should be reset, so it can properly be triggered as needed. Calls made while the server is
+// being stopped return immediately, rather than waiting for it.
 func (dsl *diskSpaceLimiter) Trigger() {
-	once := dsl.o.Load()
-	if once == nil {
-		fresh := &sync.Once{}
-		if dsl.o.CompareAndSwap(nil, fresh) {
-			once = fresh
-		} else {
-			once = dsl.o.Load()
-		}
+	if dsl.triggered.Swap(true) {
+		return
 	}
-	once.Do(func() {
-		dsl.server.PublishConsoleOutputFromDaemon("Server is exceeding the assigned disk space limit, stopping process now.")
-		if err := dsl.server.Environment.WaitForStop(dsl.server.Context(), time.Minute, true); err != nil {
-			dsl.server.Log().Error("failed to stop server after exceeding space limit!", "error", err)
-		}
-	})
+	dsl.server.PublishConsoleOutputFromDaemon("Server is exceeding the assigned disk space limit, stopping process now.")
+	if err := dsl.server.Environment.WaitForStop(dsl.server.Context(), time.Minute, true); err != nil {
+		dsl.server.Log().Error("failed to stop server after exceeding space limit!", "error", err)
+	}
 }
 
 // processConsoleOutputEvent handles output from a server's Docker container
@@ -81,7 +71,7 @@ func (s *Server) processConsoleOutputEvent(v []byte) {
 // a server. These listeners can only be removed by deleting the server as they
 // should last for the duration of the process' lifetime.
 func (s *Server) StartEventListeners() {
-	c := make(chan []byte, 8)
+	c := make(chan []byte, 32)
 	limit := newDiskLimiter(s)
 
 	s.Log().Debug("registering event listeners: console, state, resources...")
@@ -97,11 +87,25 @@ func (s *Server) StartEventListeners() {
 				if !ok {
 					return
 				}
-				go func(v []byte, limit *diskSpaceLimiter) {
-					var e events.Event
-					if err := events.DecodeTo(v, &e); err != nil {
-						return
+				var e events.Event
+				if err := events.DecodeTo(v, &e); err != nil {
+					continue
+				}
+				// State changes must be handled in the order they happened. Seeing a
+				// server go offline without seeing that it was stopping first would be
+				// treated as a crash. Handling them does not block.
+				if e.Topic == environment.StateChangeEvent {
+					if st, ok := e.Data.(string); ok {
+						// Reset the throttler when the process is started.
+						if st == environment.ProcessStartingState {
+							limit.Reset()
+							s.Throttler().Reset()
+						}
+						s.onStateChange(st)
 					}
+					continue
+				}
+				go func(v []byte, e events.Event) {
 					switch e.Topic {
 					case environment.ResourceEvent:
 						{
@@ -121,15 +125,6 @@ func (s *Server) StartEventListeners() {
 							}
 							s.Events().Publish(StatsEvent, s.Proc())
 						}
-					case environment.StateChangeEvent:
-						{
-							// Reset the throttler when the process is started.
-							if e.Data == environment.ProcessStartingState {
-								limit.Reset()
-								s.Throttler().Reset()
-							}
-							s.OnStateChange()
-						}
 					case environment.DockerImagePullStatus:
 						s.Events().Publish(InstallOutputEvent, e.Data)
 					case environment.DockerImagePullStarted:
@@ -138,7 +133,7 @@ func (s *Server) StartEventListeners() {
 						s.PublishConsoleOutputFromDaemon("Finished pulling Docker container image")
 					default:
 					}
-				}(v, limit)
+				}(v, e)
 			case <-s.Context().Done():
 				return
 			}

@@ -1,8 +1,8 @@
 package router
 
 import (
-	"bufio"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -71,7 +71,7 @@ func getDownloadBackup(c *gin.Context) {
 	c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(st.Name()))
 	c.Header("Content-Type", "application/octet-stream")
 
-	_, _ = bufio.NewReader(f).WriteTo(c.Writer)
+	_, _ = io.CopyN(c.Writer, f, st.Size())
 }
 
 // Handles downloading a specific file for a server.
@@ -119,5 +119,8 @@ func getDownloadFile(c *gin.Context) {
 	c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(st.Name()))
 	c.Header("Content-Type", "application/octet-stream")
 
-	_, _ = bufio.NewReader(f).WriteTo(c.Writer)
+	// Only send the size that was declared. A file that is still being written to,
+	// such as a log, would otherwise exceed the Content-Length, which makes the
+	// server drop the last write and the client see a truncated download.
+	_, _ = io.CopyN(c.Writer, f, st.Size())
 }

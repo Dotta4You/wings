@@ -20,6 +20,7 @@ import (
 	"github.com/pterodactyl/wings/environment/docker"
 	"github.com/pterodactyl/wings/remote"
 	"github.com/pterodactyl/wings/server/filesystem"
+	"github.com/pterodactyl/wings/system"
 )
 
 type Manager struct {
@@ -168,7 +169,7 @@ func (m *Manager) PersistStates() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(config.Get().System.GetStatesPath(), data, 0o600); err != nil {
+	if err := system.WriteFileAtomic(config.Get().System.GetStatesPath(), data, 0o600); err != nil {
 		return err
 	}
 	return nil

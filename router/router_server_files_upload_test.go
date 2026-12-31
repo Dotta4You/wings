@@ -290,3 +290,19 @@ func TestUploadStopsWhenUserIsDeauthorizedMidStream(t *testing.T) {
 	_, err = os.Stat(filepath.Join(u.root, "uploads", "second.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+// A file with the name of an existing directory is refused, and the directory is
+// left alone.
+func TestUploadKeepsDirectoryWithSameName(t *testing.T) {
+	u := newUploadTest(t, 10, 0)
+	keep := filepath.Join(u.root, "uploads", "world", "level.dat")
+	require.NoError(t, os.MkdirAll(filepath.Dir(keep), 0o755))
+	require.NoError(t, os.WriteFile(keep, []byte("data"), 0o644))
+
+	status, _ := u.upload(t, map[string][]byte{"world": []byte("x")})
+	require.NotEqual(t, http.StatusOK, status)
+
+	got, err := os.ReadFile(keep)
+	require.NoError(t, err)
+	require.Equal(t, "data", string(got))
+}
